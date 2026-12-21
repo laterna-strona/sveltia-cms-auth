@@ -1,3 +1,10 @@
 name = "sveltia-cms-auth"
 main = "src/index.js"
 compatibility_date = "2026-11-11"
+
+# zmienne ustawione w panelu Cloudflare zostają przy wdrażaniu z GitHuba
+keep_vars = true
+
+[vars]
+# adresy, na które pomocnik może wrócić z logowaniem, gdy telefon zgubi kartę z panelem
+REDIRECT_DOMAINS = "strona-uli.patrycjabiala.workers.dev, laterna.pl, www.laterna.pl"

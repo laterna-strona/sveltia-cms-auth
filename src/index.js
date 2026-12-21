@@ -7,6 +7,8 @@ const PROVIDER = 'github';
  * Pattern of the cookie that holds the CSRF token during the authorization flow.
  */
 const CSRF_COOKIE_PATTERN = new RegExp(`\\bcsrf-token=${PROVIDER}_([0-9a-f]{32})\\b`);
+// Strona, z której zaczęto logowanie. Potrzebna tylko wtedy, gdy telefon zgubi powiązanie z kartą panelu
+const SITE_COOKIE_PATTERN = /\bcms-site=([a-z0-9.-]+)\b/;
 
 /**
  * OAuth scopes: the scope to request when the client doesn’t ask for one, and the scopes that may
@@ -129,7 +131,12 @@ const serialize = (value) => JSON.stringify(value ?? null).replaceAll('<', '\\u0
  * @param {{ [key: string]: string }} [args.env] - Environment variables.
  * @returns {Response} Response with HTML.
  */
-const outputHTML = ({ provider = PROVIDER, token, refreshToken, error, errorCode, env = {} }) => {
+const outputHTML = ({ provider = PROVIDER, token, refreshToken, error, errorCode, env = {}, site }) => {
+  // Powrót do panelu bez karty, która otworzyła logowanie (np. na telefonie), tylko na zaufane adresy
+  const fallback =
+    token && site && isAllowedHostname(site, getDomainPatterns(env.REDIRECT_DOMAINS))
+      ? `https://${site}/admin/#cms-token=${encodeURIComponent(token)}`
+      : null;
   const state = error ? 'error' : 'success';
   const content = error ? { provider, error, errorCode } : { provider, token, refreshToken };
   const handshake = `authorizing:${provider}`;
@@ -137,8 +144,12 @@ const outputHTML = ({ provider = PROVIDER, token, refreshToken, error, errorCode
 
   return new Response(
     `
-      <!doctype html><html><body><script>
+      <!doctype html><html lang="pl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
+      <body style="font:16px/1.5 system-ui,sans-serif;color:#261922;padding:32px 24px;text-align:center">
+      <p id="info">Logowanie zakończone. Za chwilę wrócisz do panelu.</p><script>
         (() => {
+          const fallback = ${serialize(fallback)};
+          let answered = false;
           const trustedPatterns = ${serialize(getDomainPatterns(env.ALLOWED_DOMAINS))};
           const hasToken = ${serialize(!!token)};
           const handshake = ${serialize(handshake)};
@@ -167,20 +178,28 @@ const outputHTML = ({ provider = PROVIDER, token, refreshToken, error, errorCode
               return;
             }
 
+            answered = true;
             window.opener?.postMessage(message, origin);
           });
           window.opener?.postMessage(handshake, '*');
+          // telefon: jeśli karta z panelem nie odpowiada, wracamy do panelu w tej karcie
+          setTimeout(() => {
+            if (answered) return;
+            if (fallback) location.replace(fallback);
+            else document.getElementById('info').textContent = 'Logowanie zakończone. Zamknij tę kartę i wróć do karty z panelem.';
+          }, 2500);
         })();
       </script></body></html>
     `,
     {
-      headers: {
-        'Content-Type': 'text/html;charset=UTF-8',
+      headers: [
+        ['Content-Type', 'text/html;charset=UTF-8'],
         // The page may contain an access token and a long-lived refresh token
-        'Cache-Control': 'no-store',
+        ['Cache-Control', 'no-store'],
         // Delete CSRF token
-        'Set-Cookie': `csrf-token=deleted; HttpOnly; Max-Age=0; Path=/; SameSite=Lax; Secure`,
-      },
+        ['Set-Cookie', `csrf-token=deleted; HttpOnly; Max-Age=0; Path=/; SameSite=Lax; Secure`],
+        ['Set-Cookie', `cms-site=deleted; HttpOnly; Max-Age=0; Path=/; SameSite=Lax; Secure`],
+      ],
     },
   );
 };
@@ -294,14 +313,17 @@ const handleAuth = async (request, env) => {
   // Redirect to the authorization server
   return new Response('', {
     status: 302,
-    headers: {
-      Location: authURL,
+    headers: [
+      ['Location', authURL],
+      ['Set-Cookie', `cms-site=${/^[a-z0-9.-]+$/.test(domain ?? '') ? domain : ''}; HttpOnly; Path=/; Max-Age=600; SameSite=Lax; Secure`],
       // Cookie expires in 10 minutes; Use `SameSite=Lax` to make sure the cookie is sent by the
       // browser after redirect
-      'Set-Cookie':
+      [
+        'Set-Cookie',
         `csrf-token=${PROVIDER}_${csrfToken}; ` +
-        `HttpOnly; Path=/; Max-Age=600; SameSite=Lax; Secure`,
-    },
+          `HttpOnly; Path=/; Max-Age=600; SameSite=Lax; Secure`,
+      ],
+    ],
   });
 };
 
@@ -350,7 +372,9 @@ const handleCallback = async (request, env) => {
     return outputError('MALFORMED_RESPONSE', env);
   }
 
-  return outputHTML({ env, token, refreshToken, error });
+  const [, site] = headers.get('Cookie')?.match(SITE_COOKIE_PATTERN) ?? [];
+
+  return outputHTML({ env, token, refreshToken, error, site });
 };
 
 /**
